@@ -14,6 +14,7 @@ Every layer, including the full-attention one, sees only the newest
 
 from __future__ import annotations
 
+from functools import cache
 import json
 import logging
 from dataclasses import dataclass
@@ -28,6 +29,226 @@ from . import INKLING2_MODEL_TYPES
 logger = logging.getLogger(__name__)
 
 DRAFT_FILENAME = "mtp.safetensors"
+_MARKOV_QUANT_BITS = 8
+_MARKOV_QUANT_GROUP = 64
+_MARKOV_ARGMAX_P2_THREADS = 256
+
+# Coalesced Q8 Markov dot product: 16 lanes per vocab row read one contiguous
+# 256-byte uint4 burst (256 Q8 weights), and each 16-lane subgroup processes 4
+# rows so the latent vector stays in registers.
+_MARKOV_Q8_LOGITS_SOURCE = r"""
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sub_id = tid >> 4;
+    const uint lane = tid & 15u;
+    const uint g = lane >> 2;
+    const uint v0 = (threadgroup_position_in_grid.x * 8u + sub_id) * 4u;
+
+    threadgroup float x_sh[256];
+    x_sh[tid] = float(latent[tid]);
+    x_sh[tid + 128u] = float(latent[tid + 128u]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (v0 >= V_VAL) {
+      return;
+    }
+
+    const threadgroup float4* xp = ((const threadgroup float4*)x_sh) + lane * 4u;
+    const float4 f0 = xp[0];
+    const float4 f1 = xp[1];
+    const float4 f2 = xp[2];
+    const float4 f3 = xp[3];
+    const float4 xs = (f0 + f1) + (f2 + f3);
+    const float xsum = (xs.x + xs.y) + (xs.z + xs.w);
+
+    _Pragma("clang loop unroll(full)")
+    for (uint r = 0u; r < 4u; ++r) {
+      const uint v = v0 + r;
+      if (v >= V_VAL) {
+        break;
+      }
+      const uint4 pw = ((const device uint4*)w)[size_t(v) * 16u + lane];
+      const float sc = float(scales[size_t(v) * 4u + g]);
+      const float bi = float(biases[size_t(v) * 4u + g]);
+      const float qd =
+          dot(float4(as_type<uchar4>(pw.x)), f0) +
+          dot(float4(as_type<uchar4>(pw.y)), f1) +
+          dot(float4(as_type<uchar4>(pw.z)), f2) +
+          dot(float4(as_type<uchar4>(pw.w)), f3);
+      float val = qd * sc + xsum * bi;
+      val += simd_shuffle_xor(val, 8);
+      val += simd_shuffle_xor(val, 4);
+      val += simd_shuffle_xor(val, 2);
+      val += simd_shuffle_xor(val, 1);
+      if (lane == 0u) {
+        if (v < UNPADDED_V) {
+          float lg = float(base_logits[v]) + val + float(fold_bias[v]);
+          const float cap = softcap[0];
+          if (cap > 0.0f) {
+            lg = metal::tanh(lg / cap) * cap;
+          }
+          out[v] = lg;
+        } else {
+          out[v] = -INFINITY;
+        }
+      }
+    }
+"""
+
+# Greedy pass 1: same coalesced Q8 dot product, reducing to one (val, idx) per
+# threadgroup. Skips tanh because softcapping is strictly monotonic for cap > 0.
+_MARKOV_Q8_ARGMAX_P1_SOURCE = r"""
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sub_id = tid >> 4;
+    const uint lane = tid & 15u;
+    const uint g = lane >> 2;
+    const uint tg_id = threadgroup_position_in_grid.x;
+    const uint v0 = (tg_id * 8u + sub_id) * 4u;
+
+    threadgroup float x_sh[256];
+    x_sh[tid] = float(latent[tid]);
+    x_sh[tid + 128u] = float(latent[tid + 128u]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float best_v = -INFINITY;
+    uint best_i = 0u;
+    if (v0 < UNPADDED_V) {
+      const threadgroup float4* xp = ((const threadgroup float4*)x_sh) + lane * 4u;
+      const float4 f0 = xp[0];
+      const float4 f1 = xp[1];
+      const float4 f2 = xp[2];
+      const float4 f3 = xp[3];
+      const float4 xs = (f0 + f1) + (f2 + f3);
+      const float xsum = (xs.x + xs.y) + (xs.z + xs.w);
+
+      _Pragma("clang loop unroll(full)")
+      for (uint r = 0u; r < 4u; ++r) {
+        const uint v = v0 + r;
+        if (v >= UNPADDED_V) {
+          break;
+        }
+        const uint4 pw = ((const device uint4*)w)[size_t(v) * 16u + lane];
+        const float sc = float(scales[size_t(v) * 4u + g]);
+        const float bi = float(biases[size_t(v) * 4u + g]);
+        const float qd =
+            dot(float4(as_type<uchar4>(pw.x)), f0) +
+            dot(float4(as_type<uchar4>(pw.y)), f1) +
+            dot(float4(as_type<uchar4>(pw.z)), f2) +
+            dot(float4(as_type<uchar4>(pw.w)), f3);
+        float val = qd * sc + xsum * bi;
+        val += simd_shuffle_xor(val, 8);
+        val += simd_shuffle_xor(val, 4);
+        val += simd_shuffle_xor(val, 2);
+        val += simd_shuffle_xor(val, 1);
+        if (lane == 0u) {
+          const float lg = float(base_logits[v]) + val + float(fold_bias[v]);
+          if (lg > best_v) {
+            best_v = lg;
+            best_i = v;
+          }
+        }
+      }
+    }
+
+    threadgroup float sh_v[8];
+    threadgroup uint sh_i[8];
+    if (lane == 0u) {
+      sh_v[sub_id] = best_v;
+      sh_i[sub_id] = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+      float mv = sh_v[0];
+      uint mi = sh_i[0];
+      for (uint k = 1u; k < 8u; ++k) {
+        if (sh_v[k] > mv || (sh_v[k] == mv && sh_i[k] < mi)) {
+          mv = sh_v[k];
+          mi = sh_i[k];
+        }
+      }
+      blk_val[tg_id] = mv;
+      blk_idx[tg_id] = mi;
+    }
+"""
+
+_MARKOV_Q8_ARGMAX_P2_SOURCE = r"""
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5;
+    float best_v = -INFINITY;
+    uint best_i = 0u;
+    for (uint b = tid; b < N_BLKS; b += 256u) {
+      const float v = blk_val[b];
+      const uint idx = blk_idx[b];
+      if (v > best_v || (v == best_v && idx < best_i)) {
+        best_v = v;
+        best_i = idx;
+      }
+    }
+    for (ushort off = 16u; off > 0u; off >>= 1u) {
+      const float ov = simd_shuffle_xor(best_v, off);
+      const uint oi = simd_shuffle_xor(best_i, off);
+      if (ov > best_v || (ov == best_v && oi < best_i)) {
+        best_v = ov;
+        best_i = oi;
+      }
+    }
+    threadgroup float sg_v[8];
+    threadgroup uint sg_i[8];
+    if (lane == 0u) {
+      sg_v[sg] = best_v;
+      sg_i[sg] = best_i;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) {
+      float mv = sg_v[0];
+      uint mi = sg_i[0];
+      for (uint k = 1u; k < 8u; ++k) {
+        if (sg_v[k] > mv || (sg_v[k] == mv && sg_i[k] < mi)) {
+          mv = sg_v[k];
+          mi = sg_i[k];
+        }
+      }
+      out_idx[0] = mi;
+    }
+"""
+
+
+@cache
+def _markov_q8_logits_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_inkling2_markov_q8_logits",
+        input_names=[
+            "latent",
+            "w",
+            "scales",
+            "biases",
+            "base_logits",
+            "fold_bias",
+            "softcap",
+        ],
+        output_names=["out"],
+        source=_MARKOV_Q8_LOGITS_SOURCE,
+    )
+
+
+@cache
+def _markov_q8_argmax_p1_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_inkling2_markov_q8_argmax_p1",
+        input_names=["latent", "w", "scales", "biases", "base_logits", "fold_bias"],
+        output_names=["blk_val", "blk_idx"],
+        source=_MARKOV_Q8_ARGMAX_P1_SOURCE,
+    )
+
+
+@cache
+def _markov_q8_argmax_p2_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_inkling2_markov_q8_argmax_p2",
+        input_names=["blk_val", "blk_idx"],
+        output_names=["out_idx"],
+        source=_MARKOV_Q8_ARGMAX_P2_SOURCE,
+    )
 
 
 def bundled_inkling2_dspark_path(model_path: str | Path) -> Path | None:
@@ -190,6 +411,9 @@ class Inkling2MarkovHead(nn.Module):
         self.dflare_norm = nn.RMSNorm(h, eps=config.rms_norm_eps)
         self._eps = config.rms_norm_eps
         self._softcap = config.final_logit_softcapping
+        self._softcap_arr = mx.array([float(config.final_logit_softcapping)], dtype=mx.float32)
+        self._vocab_size = config.vocab_size
+        self._unpadded_vocab_size = min(config.unpadded_vocab_size, config.vocab_size)
         self._vocab_bias = None
         if config.unpadded_vocab_size < config.vocab_size:
             self._vocab_bias = mx.where(
@@ -198,6 +422,9 @@ class Inkling2MarkovHead(nn.Module):
                 -mx.inf,
             ).astype(mx.float32)
         self._fold_weight = None
+        self._fold_weight_q = None
+        self._fold_scales = None
+        self._fold_biases = None
         self._fold_bias = None
         self._alpha = None
         self._f_rnn: dict[Any, mx.array] = {}
@@ -212,7 +439,8 @@ class Inkling2MarkovHead(nn.Module):
         mode = getattr(lm_head, "mode", "affine")
         proj = self.hidden_out.weight.astype(mx.float32)
         bias = self.hidden_out.bias.astype(mx.float32)
-        rows, biases = [], []
+        quantize_fold = self.rank % _MARKOV_QUANT_GROUP == 0
+        rows, scales, qbiases, biases = [], [], [], []
         # A quantized head is dequantized a chunk at a time: the whole float
         # matrix would be several times the folded result.
         packed_biases = lm_head.get("biases") if quantized else None
@@ -229,12 +457,39 @@ class Inkling2MarkovHead(nn.Module):
                     mode=mode,
                 )
             head = head.astype(mx.float32)
-            rows.append((head @ proj).astype(mx.bfloat16))
-            biases.append((head @ bias).astype(mx.bfloat16))
-            mx.eval(rows[-1], biases[-1])
-        self._fold_weight = mx.concatenate(rows, axis=0)
+            folded = (head @ proj).astype(mx.bfloat16)
+            folded_bias = (head @ bias).astype(mx.bfloat16)
+            if quantize_fold:
+                wq, sq, bq = mx.quantize(
+                    folded, group_size=_MARKOV_QUANT_GROUP, bits=_MARKOV_QUANT_BITS
+                )
+                rows.append(wq)
+                scales.append(sq)
+                qbiases.append(bq)
+                biases.append(folded_bias)
+                mx.eval(wq, sq, bq, folded_bias)
+            else:
+                rows.append(folded)
+                biases.append(folded_bias)
+                mx.eval(folded, folded_bias)
         self._fold_bias = mx.concatenate(biases, axis=0)
-        mx.eval(self._fold_weight, self._fold_bias)
+        if quantize_fold:
+            self._fold_weight = None
+            self._fold_weight_q = mx.concatenate(rows, axis=0)
+            self._fold_scales = mx.concatenate(scales, axis=0)
+            self._fold_biases = mx.concatenate(qbiases, axis=0)
+            mx.eval(
+                self._fold_weight_q,
+                self._fold_scales,
+                self._fold_biases,
+                self._fold_bias,
+            )
+        else:
+            self._fold_weight = mx.concatenate(rows, axis=0)
+            self._fold_weight_q = None
+            self._fold_scales = None
+            self._fold_biases = None
+            mx.eval(self._fold_weight, self._fold_bias)
 
     def prepare_block(self, draft_hidden, context, lengths, uids) -> None:
         """Reset the RNN for a new block; refresh each row's committed taps."""
@@ -255,7 +510,7 @@ class Inkling2MarkovHead(nn.Module):
         for uid in uids:
             self._f_rnn.pop(uid, None)
 
-    def apply_step_logits(self, base_logits: mx.array, prev_tokens: mx.array):
+    def _step_latent(self, prev_tokens: mx.array) -> mx.array:
         state = self._state
         dtype = state.dtype
         inputs = mx.concatenate(
@@ -273,15 +528,94 @@ class Inkling2MarkovHead(nn.Module):
         kept = (gate * state).astype(dtype)
         blend = ((1.0 - gate) * mx.tanh(proj[:, r : 2 * r]).astype(dtype)).astype(dtype)
         self._state = kept + blend
-        latent = mx.tanh(proj[:, 2 * r :]).astype(dtype)
-        bias = latent @ self._fold_weight.T + self._fold_bias
         self._step += 1
+        return mx.tanh(proj[:, 2 * r :]).astype(dtype)
+
+    def _q8_kernel_eligible(self, base_logits: mx.array) -> bool:
+        return (
+            mx.default_device() == mx.gpu
+            and self._fold_weight_q is not None
+            and self.rank == 256
+            and base_logits.ndim == 2
+            and base_logits.shape[0] == 1
+            and base_logits.shape[1] == self._vocab_size
+        )
+
+    def apply_step_logits(self, base_logits: mx.array, prev_tokens: mx.array):
+        latent = self._step_latent(prev_tokens)
+        if self._q8_kernel_eligible(base_logits):
+            v = self._vocab_size
+            return _markov_q8_logits_kernel()(
+                inputs=[
+                    latent,
+                    self._fold_weight_q,
+                    self._fold_scales,
+                    self._fold_biases,
+                    base_logits,
+                    self._fold_bias,
+                    self._softcap_arr,
+                ],
+                template=[("V_VAL", v), ("UNPADDED_V", self._unpadded_vocab_size)],
+                grid=(((v + 31) // 32) * 128, 1, 1),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(1, v)],
+                output_dtypes=[mx.float32],
+            )[0]
+        if self._fold_weight_q is not None:
+            raw_bias = mx.quantized_matmul(
+                latent.astype(self._fold_scales.dtype),
+                self._fold_weight_q,
+                self._fold_scales,
+                self._fold_biases,
+                transpose=True,
+                group_size=_MARKOV_QUANT_GROUP,
+                bits=_MARKOV_QUANT_BITS,
+            )
+            bias = raw_bias.astype(mx.float32) + self._fold_bias.astype(mx.float32)
+        else:
+            bias = latent @ self._fold_weight.T + self._fold_bias
         logits = base_logits.astype(mx.float32) + bias.astype(mx.float32)
         if self._softcap:
             logits = mx.tanh(logits / self._softcap) * self._softcap
         if self._vocab_bias is not None:
             logits = logits + self._vocab_bias
         return logits
+
+    def apply_step_argmax(
+        self, base_logits: mx.array, prev_tokens: mx.array
+    ) -> mx.array:
+        if (
+            self._q8_kernel_eligible(base_logits)
+            and self._softcap >= 0.0
+            and self._unpadded_vocab_size > 0
+        ):
+            latent = self._step_latent(prev_tokens)
+            unpadded = self._unpadded_vocab_size
+            n_blks = (unpadded + 31) // 32
+            blk_val, blk_idx = _markov_q8_argmax_p1_kernel()(
+                inputs=[
+                    latent,
+                    self._fold_weight_q,
+                    self._fold_scales,
+                    self._fold_biases,
+                    base_logits,
+                    self._fold_bias,
+                ],
+                template=[("UNPADDED_V", unpadded)],
+                grid=(n_blks * 128, 1, 1),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(n_blks,), (n_blks,)],
+                output_dtypes=[mx.float32, mx.uint32],
+            )
+            return _markov_q8_argmax_p2_kernel()(
+                inputs=[blk_val, blk_idx],
+                template=[("N_BLKS", n_blks)],
+                grid=(_MARKOV_ARGMAX_P2_THREADS, 1, 1),
+                threadgroup=(_MARKOV_ARGMAX_P2_THREADS, 1, 1),
+                output_shapes=[(1,)],
+                output_dtypes=[mx.uint32],
+            )[0]
+        return mx.argmax(self.apply_step_logits(base_logits, prev_tokens), axis=-1)
 
 
 class Inkling2DSparkModel(nn.Module):
@@ -320,6 +654,7 @@ class Inkling2DSparkModel(nn.Module):
         # Generation runs on another thread; nothing lazy may outlive the load.
         lazy = [layer.self_attn._alpha for layer in self.layers]
         lazy.append(self.markov_head._alpha)
+        lazy.append(self.markov_head._softcap_arr)
         if self.markov_head._vocab_bias is not None:
             lazy.append(self.markov_head._vocab_bias)
         mx.eval(lazy)

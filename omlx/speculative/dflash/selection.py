@@ -48,9 +48,15 @@ def select_markov(markov, logits, anchors, samplers) -> list[tuple]:
     batch = len(samplers)
     prev = anchors.reshape(-1)
     tokens, accepts = [], [[] for _ in range(batch)]
+    all_greedy = all(sampler is None for sampler in samplers)
+    step_argmax = getattr(markov, "apply_step_argmax", None) if all_greedy else None
     for step in range(logits.shape[1]):
+        if step_argmax is not None:
+            prev = step_argmax(logits[:, step], prev)
+            tokens.append(prev)
+            continue
         step_logits = markov.apply_step_logits(logits[:, step], prev)
-        if all(sampler is None for sampler in samplers):
+        if all_greedy:
             prev = mx.argmax(step_logits, axis=-1)
         elif all(sampler is not None for sampler in samplers):
             lp = step_logits - mx.logsumexp(step_logits, axis=-1, keepdims=True)

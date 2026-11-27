@@ -2098,6 +2098,110 @@ def test_inkling2_dspark_fold_dequantizes_the_head_in_chunks():
         assert mx.array_equal(head._fold_bias[start:end], expected)
 
 
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("softcap", [30.0, 0.0])
+def test_inkling2_dspark_q8_markov_logits_and_argmax_parity(dtype, softcap):
+    from omlx.patches.inkling2.dspark import Inkling2DSparkConfig, Inkling2MarkovHead
+    from omlx.speculative.dflash.selection import select_markov
+
+    mx.random.seed(17)
+    vocab, unpadded, hidden, rank, steps = 1024, 997, 64, 256, 4
+    lm_head = nn.QuantizedLinear.from_linear(
+        nn.Linear(hidden, vocab, bias=False), group_size=64, bits=8
+    )
+    cfg = Inkling2DSparkConfig(
+        hidden_size=hidden,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=32,
+        intermediate_size=128,
+        rms_norm_eps=1e-6,
+        rope_theta=1e6,
+        local_layer_ids=[],
+        sliding_window=64,
+        block_size=steps + 1,
+        markov_rank=rank,
+        target_layer_ids=[1],
+        vocab_size=vocab,
+        unpadded_vocab_size=unpadded,
+        final_logit_softcapping=softcap,
+    )
+    head = Inkling2MarkovHead(cfg)
+    head._alpha = mx.array([1.0], dtype=dtype)
+    head.fold(lm_head)
+    assert head._fold_weight is None
+    assert head._fold_weight_q is not None
+
+    # Reference: dequantized Q8 weights through eager MLX math.
+    fold_ref = mx.dequantize(
+        head._fold_weight_q, head._fold_scales, head._fold_biases, 64, 8
+    ).astype(mx.float32)
+    draft_hidden = (mx.random.normal((1, steps, hidden)) * 0.2).astype(dtype)
+    context = (mx.random.normal((1, 2, hidden)) * 0.2).astype(dtype)
+    base_logits = (mx.random.normal((1, steps, vocab)) * 4.0).astype(dtype)
+    # Place distinct peaks well above noise so argmax is unambiguous across dtypes.
+    peak_ids = [11, 513, 996, 42]
+    for s, tok in enumerate(peak_ids):
+        base_logits = base_logits.at[0, s, tok].add(25.0)
+    # Also place a higher value in the padded tail to ensure unpadded masking holds.
+    base_logits = base_logits.at[0, :, unpadded + 3].add(50.0)
+    anchors = mx.array([[7]], dtype=mx.uint32)
+    mx.eval(fold_ref, draft_hidden, context, base_logits, anchors)
+
+    head.prepare_block(draft_hidden, context, [2], ["u0"])
+    prev = anchors.reshape(-1)
+    q8_logits_steps = []
+    for s in range(steps):
+        lg = head.apply_step_logits(base_logits[:, s], prev)
+        q8_logits_steps.append(lg)
+        prev = mx.argmax(lg, axis=-1)
+    mx.eval(*q8_logits_steps)
+
+    # Compare fused Q8 logit kernel against eager quantized_matmul reference.
+    head.prepare_block(draft_hidden, context, [2], ["u0"])
+    prev_ref = anchors.reshape(-1)
+    for s in range(steps):
+        latent = head._step_latent(prev_ref).astype(mx.float32)
+        bias = latent @ fold_ref.T + head._fold_bias.astype(mx.float32)
+        ref = base_logits[:, s].astype(mx.float32) + bias
+        if softcap:
+            ref = mx.tanh(ref / softcap) * softcap
+        ref = mx.where(mx.arange(vocab) < unpadded, ref, -mx.inf)
+        got = q8_logits_steps[s]
+        assert mx.all(mx.isneginf(got[:, unpadded:])).item()
+        diff = mx.max(mx.abs(got[:, :unpadded] - ref[:, :unpadded])).item()
+        assert diff < 2e-2, f"step {s} logit diff {diff}"
+        prev_ref = mx.argmax(ref, axis=-1)
+
+    # Verify fused no-tanh argmax matches select_markov greedy tokens exactly.
+    head.prepare_block(draft_hidden, context, [2], ["u0"])
+    greedy_props = select_markov(head, base_logits, anchors, [None])
+    got_tokens = [int(t.item()) for t in greedy_props[0][0]]
+    mx.eval(*greedy_props[0][0])
+    assert got_tokens == peak_ids
+    assert all(t.dtype == mx.uint32 for t in greedy_props[0][0])
+
+    # Verify batch > 1 uses quantized_matmul cleanly.
+    head.prepare_block(
+        mx.concatenate([draft_hidden, draft_hidden], axis=0),
+        mx.concatenate([context, context], axis=0),
+        [2, 2],
+        ["b0", "b1"],
+    )
+    batched_logits = head.apply_step_logits(
+        mx.concatenate([base_logits[:, 0], base_logits[:, 0]], axis=0),
+        mx.array([7, 7], dtype=mx.uint32),
+    )
+    mx.eval(batched_logits)
+    assert batched_logits.shape == (2, vocab)
+    assert mx.all(mx.isneginf(batched_logits[:, unpadded:])).item()
+    bdiff = mx.max(
+        mx.abs(batched_logits[0, :unpadded] - q8_logits_steps[0][0, :unpadded])
+    ).item()
+    assert bdiff < 1e-2
+
+
 def _attention_inputs(length, keys, hq=8, hkv=2, d=128, r=16):
     mx.random.seed(length)
     q = (mx.random.normal((1, hq, length, d)) * 3).astype(mx.bfloat16)
